@@ -1,4 +1,5 @@
 import hashlib
+import re
 import secrets
 from collections import OrderedDict, deque
 from datetime import datetime, timedelta, timezone
@@ -28,12 +29,20 @@ def utcnow() -> datetime:
 def normalize_username(value: str) -> str:
     return value.strip().lower()
 
-def hash_password(password: str, username: str = "") -> str:
+def validate_password(password: str, username: str = "") -> None:
     if not MIN_PASSWORD_LENGTH <= len(password) <= MAX_PASSWORD_LENGTH:
         raise ValueError(f"Пароль должен содержать от {MIN_PASSWORD_LENGTH} до {MAX_PASSWORD_LENGTH} символов")
     normalized = password.strip().casefold()
-    if normalized in _common_passwords or normalized == username.casefold():
-        raise ValueError("Выберите пароль, который не совпадает с логином или распространённым паролем")
+    login = normalize_username(username)
+    base = normalized.rstrip("!@#$%^&*._-")
+    if (login and (normalized == login or len(login) >= 4 and login in normalized)):
+        raise ValueError("Пароль не должен содержать логин")
+    if (base in _common_passwords or base.startswith(("password", "qwerty", "123456", "пароль"))
+            or re.search(r"(.)\1{5,}", normalized) or base.isdecimal()):
+        raise ValueError("Выберите пароль без распространённых слов и простых последовательностей")
+
+def hash_password(password: str, username: str = "") -> str:
+    validate_password(password, username)
     return _hasher.hash(password)
 
 def verify_password(password_hash: str, password: str) -> bool:

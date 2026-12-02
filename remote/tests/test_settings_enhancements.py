@@ -142,6 +142,8 @@ def test_smtp_save_test_delivery_and_secret_masking(isolated_client, monkeypatch
     assert saved.status_code == 200, saved.text
     incomplete = client.post("/api/settings/smtp", json={"csrf": token(client)})
     assert incomplete.status_code == 422
+    blank = client.post("/api/settings/smtp", json={"csrf": token(client), **mailer.DEFAULT_CONFIG})
+    assert blank.status_code == 422
     assert client.get("/api/settings/smtp").json() == saved.json()["settings"]
     assert "smtp-private-password" not in saved.text
     assert saved.json()["settings"]["recipients"] == ["one@example.com", "TWO@example.com"]
@@ -256,3 +258,26 @@ def test_smtp_report_contains_plain_text_and_html_alternative(monkeypatch):
     assert len(messages) == 1
     assert messages[0].get_content_type() == "multipart/alternative"
     assert [part.get_content_type() for part in messages[0].iter_parts()] == ["text/plain", "text/html"]
+
+def test_source_controls_and_audit(isolated_client):
+    client, sessions = isolated_client
+    with sessions() as db:
+        builtin = FirmwareSource(name="Builtin test", vendor="Vendor", source_type="builtin",
+                                 base_url="https://example.com", allowed_domains="example.com", builtin_provider="qtech")
+        draft = FirmwareSource(name="Draft test", vendor="Vendor", source_type="https",
+                               base_url="https://example.com", allowed_domains="example.com", enabled=False, draft=True)
+        db.add_all([builtin, draft])
+        db.commit()
+        builtin_id, draft_id = builtin.id, draft.id
+    csrf = token(client)
+    state = client.post(f"/settings/sources/{builtin_id}/state", data={"enabled": "false", "csrf": csrf}, follow_redirects=False)
+    assert state.status_code == 303
+    sources_page = client.get("/settings?tab=sources")
+    assert "Отключён" in sources_page.text and "Удалить источник" in sources_page.text
+    assert client.post(f"/settings/sources/{builtin_id}/delete", data={"csrf": csrf}).status_code == 409
+    assert client.post(f"/settings/sources/{draft_id}/delete", data={"csrf": csrf}, follow_redirects=False).status_code == 303
+    with sessions() as db:
+        assert db.get(FirmwareSource, builtin_id).enabled is False
+        assert db.get(FirmwareSource, draft_id) is None
+    report = client.get("/users/audit")
+    assert "source.disable" in report.text and "source.delete" in report.text

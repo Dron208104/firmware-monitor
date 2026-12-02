@@ -17,6 +17,7 @@ class Settings(BaseSettings):
     session_inactivity_minutes: int = 15
     session_cookie_secure: bool = False
     hsts_max_age: int = Field(default=300, ge=0)
+    api_docs_enabled: bool = False
     initial_admin_username: str = ""
     initial_admin_password: str = ""
     auth_disabled: bool = False

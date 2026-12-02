@@ -58,6 +58,30 @@ def test_csrf_token_is_bound_to_its_session():
     assert not valid_csrf_token(token, "session-two")
     assert not valid_csrf_token(token)
 
+def test_database_id_bounds_and_json_name_types(monkeypatch):
+    monkeypatch.setattr(settings, "auth_disabled", True)
+    with TestClient(app) as client:
+        assert client.head("/login").status_code == 200
+        csrf = client.cookies["csrf"]
+        large_id = 2**63
+        assert client.get(f"/devices/{large_id}/edit").status_code == 422
+        assert client.post("/api/devices/move", json={"csrf": csrf, "device_ids": [large_id]}).status_code == 422
+        assert client.post("/api/folders", json={"csrf": csrf, "name": None}).status_code == 422
+        assert client.post("/api/connection-profiles", json={"csrf": csrf, "name": {}}).status_code == 422
+
+def test_login_limit_for_account_is_scoped_to_client_address(monkeypatch):
+    monkeypatch.setattr(auth, "_attempts", auth.OrderedDict())
+    limited = auth.rate_key("192.0.2.1", "Admin")
+    for _ in range(5):
+        auth.record_login_failure(limited)
+    assert not auth.login_allowed(limited)
+    assert auth.login_allowed(auth.rate_key("192.0.2.2", "admin"))
+
+@pytest.mark.parametrize("password", ["Qwertyuiopasd", "aaaaaaaaaaaa1", "Password1234!", "PrefixExampleUserSuffix"])
+def test_password_policy_rejects_common_patterns_and_login(password):
+    with pytest.raises(ValueError):
+        auth.validate_password(password, "exampleuser")
+
 
 def test_hsts_is_only_enabled_for_secure_cookie_configuration(monkeypatch):
     monkeypatch.setattr(settings,"session_cookie_secure",True)

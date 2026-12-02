@@ -137,6 +137,10 @@ def normalize_smtp_config(data: dict, *, password_saved: bool = False) -> dict:
 def save_smtp_config(db: Session, data: dict) -> dict:
     password = str(data.get("password") or "")
     config = normalize_smtp_config(data, password_saved=bool(password or _setting(db, PASSWORD_KEY)))
+    routing_fields = ("host", "username", "sender_email", "recipients")
+    previous = load_smtp_config(db)
+    if any(previous[key] for key in routing_fields) and not any(config[key] for key in routing_fields):
+        raise ValueError("Чтобы отключить уведомления, выключите их, сохранив параметры подключения")
     if password:
         try:
             _put_setting(db, PASSWORD_KEY, encrypt_secret(password))

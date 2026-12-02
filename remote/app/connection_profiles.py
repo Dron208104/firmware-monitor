@@ -42,7 +42,8 @@ def profile_payload(profile: ConnectionProfile) -> dict:
 
 
 def apply_profile_data(profile: ConnectionProfile, data: dict) -> None:
-    name = str(data.get("name", "")).strip()
+    value = data.get("name", profile.name)
+    name = value.strip() if isinstance(value, str) else ""
     version = str(data.get("snmp_version", "2c"))
     if not name or len(name) > 120:
         raise ValueError("Укажите название профиля до 120 символов")

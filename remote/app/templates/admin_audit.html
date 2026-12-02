@@ -1,0 +1,21 @@
+{% extends 'base.html' %}
+{% from '_page_header.html' import page_header %}
+{% block content %}
+{% call page_header('АДМИНИСТРИРОВАНИЕ', 'Журнал действий', 'Последние 200 действий') %}
+<a class="btn secondary" href="/users">Пользователи</a>
+{% endcall %}
+<section class="panel">
+  <div class="table-wrap">
+    <table>
+      <thead><tr><th>Время (UTC)</th><th>Пользователь</th><th>Действие</th><th>Объект</th><th>Подробности</th></tr></thead>
+      <tbody>
+      {% for entry, username in rows %}
+        <tr><td>{{ entry.created_at.strftime('%d.%m.%Y %H:%M:%S') }}</td><td>{{ username or (entry.actor_user_id or '—') }}</td><td>{{ entry.action }}</td><td>{{ entry.target }}</td><td>{{ entry.details or '—' }}</td></tr>
+      {% else %}
+        <tr><td colspan="5">Действий пока нет</td></tr>
+      {% endfor %}
+      </tbody>
+    </table>
+  </div>
+</section>
+{% endblock %}

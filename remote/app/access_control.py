@@ -5,6 +5,7 @@ from sqlalchemy import false, select
 from sqlalchemy.orm import Session
 
 from .models import Device, EquipmentFolder, User, UserFolderAccess
+from .schemas import parse_db_id
 
 
 def is_system_admin(user: User) -> bool:
@@ -45,7 +46,7 @@ def normalize_folder_ids(db: Session, values) -> set[int]:
     if not isinstance(values, list):
         raise ValueError("Выберите разрешённые каталоги")
     try:
-        folder_ids = {int(value) for value in values}
+        folder_ids = {parse_db_id(value) for value in values}
     except (TypeError, ValueError) as exc:
         raise ValueError("Выберите корректные каталоги") from exc
     if folder_ids:

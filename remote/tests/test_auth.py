@@ -126,7 +126,7 @@ def test_admin_can_assign_viewer_folders(monkeypatch):
         folder=EquipmentFolder(name="Офис");db.add(folder);db.commit();db.refresh(folder);folder_id=folder.id
     with TestClient(app) as client:
         login(client);csrf=client.cookies["csrf"]
-        created=client.post("/api/users",json={"csrf":csrf,"username":"limited","display_name":"Limited","role":"viewer","password":"Password88!Test","folder_ids":[folder_id]})
+        created=client.post("/api/users",json={"csrf":csrf,"username":"limited","display_name":"Limited","role":"viewer","password":"SpruceLake88!","folder_ids":[folder_id]})
         assert created.status_code==201 and created.json()["folder_ids"]==[folder_id]
         user_id=created.json()["id"]
         cleared=client.patch(f"/api/users/{user_id}",json={"csrf":csrf,"folder_ids":[]})
@@ -176,6 +176,20 @@ def test_password_minimum_is_twelve_characters():
     with pytest.raises(ValueError,match="от 12 до 256"):
         hash_password("12345678901")
 
+def test_legacy_password_requires_change_after_login(monkeypatch):
+    from app import auth
+
+    clean_auth()
+    user_id = add_user()
+    with SessionLocal() as db:
+        db.get(User, user_id).password_hash = auth._hasher.hash("OldPass8")
+        db.commit()
+    monkeypatch.setattr(settings, "auth_disabled", False)
+    with TestClient(app) as client:
+        response = login(client, password="OldPass8")
+        assert response.headers["location"] == "/change-password"
+        assert client.get("/", follow_redirects=False).headers["location"] == "/change-password"
+
 def test_admin_can_login_with_new_password_after_self_reset(monkeypatch):
     clean_auth();admin_id=add_user();monkeypatch.setattr(settings,"auth_disabled",False)
     with TestClient(app) as client:
@@ -222,4 +236,4 @@ def test_first_login_password_must_differ(monkeypatch):
     with TestClient(app) as client:
         login(client,"forced","Temporary88!Test");client.get("/change-password");csrf=client.cookies["csrf"]
         response=client.post("/change-password",data={"csrf":csrf,"current_password":"Temporary88!Test","password":"Temporary88!Test","confirmation":"Temporary88!Test"})
-        assert response.status_code==200 and "отличаться от временного" in response.text
+        assert response.status_code==422 and "отличаться от временного" in response.text

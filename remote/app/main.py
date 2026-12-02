@@ -3,7 +3,9 @@ from datetime import datetime
 from contextlib import asynccontextmanager
 from html import escape
 from pathlib import Path
+from typing import Annotated
 from fastapi import Depends, FastAPI, Form, HTTPException, Request
+from fastapi import Path as ApiPath
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
@@ -18,9 +20,9 @@ from .connection_profiles import apply_profile_data, profile_payload
 from .db import Base, SessionLocal, engine, get_db
 from .migrations import migrate_sqlite
 from . import mailer
-from .models import ApplicationSetting, CheckHistory, ConnectionProfile, Device, EquipmentFolder, EquipmentModel, EquipmentVendor, FirmwareEvent, FirmwareSource, User, UserFolderAccess, UserSession, now
+from .models import AdminAuditLog, ApplicationSetting, CheckHistory, ConnectionProfile, Device, EquipmentFolder, EquipmentModel, EquipmentVendor, FirmwareEvent, FirmwareSource, User, UserFolderAccess, UserSession, now
 from .availability import ping_address
-from .schemas import DeviceCreate, DeviceOut
+from .schemas import MAX_DB_ID, DbId, DeviceCreate, DeviceOut, parse_db_id
 from .services import poll_installed_version
 from .snmp import validate_version_settings
 from .security import browser_http_url, csrf_token, decrypt_secret, encrypt_secret, valid_csrf_token, validate_encryption_configuration, validate_public_url, validate_firmware_source_url
@@ -28,10 +30,11 @@ from .source_status import source_status_view
 from .versioning import compare_for_vendor
 from .firmware.service import check_model_source, latest_release, queue_firmware_reminders
 from .reports import build_equipment_pdf, build_equipment_xlsx
-from .auth import MAX_PASSWORD_LENGTH, SESSION_COOKIE, active_admin_count, audit, clear_login_failures, create_initial_admin, create_session, hash_password, login_allowed, normalize_username, rate_key, record_login_failure, revoke_session, session_user, token_hash, verify_password, verify_user_credentials
+from .auth import MAX_PASSWORD_LENGTH, SESSION_COOKIE, active_admin_count, audit, clear_login_failures, create_initial_admin, create_session, hash_password, login_allowed, normalize_username, rate_key, record_login_failure, revoke_session, session_user, token_hash, validate_password, verify_password, verify_user_credentials
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
 BASE = Path(__file__).parent
+PathId = Annotated[int, ApiPath(gt=0, le=MAX_DB_ID)]
 templates = Jinja2Templates(directory=BASE/"templates")
 templates.env.filters["browser_http_url"] = browser_http_url
 
@@ -193,7 +196,7 @@ async def lifespan(app):
     yield
     scheduler.shutdown(wait=False)
 
-app = FastAPI(title=settings.app_name, lifespan=lifespan)
+app = FastAPI(title=settings.app_name, lifespan=lifespan, openapi_url="/openapi.json" if settings.api_docs_enabled else None)
 app.add_middleware(RequestBodyLimitMiddleware,max_bytes=settings.max_request_bytes)
 app.mount("/static", StaticFiles(directory=BASE/"static"), name="static")
 
@@ -240,6 +243,23 @@ async def read_json_object(request: Request) -> dict:
         raise HTTPException(422, "Ожидается JSON-объект")
     return data
 
+def optional_db_id(value: object, field: str) -> int | None:
+    if value is None or value == "":
+        return None
+    try:
+        return parse_db_id(value)
+    except ValueError as exc:
+        raise HTTPException(422, f"Некорректный идентификатор: {field}") from exc
+
+def input_name(value: object, field: str = "name") -> str:
+    if not isinstance(value, str) or not value.strip() or len(value.strip()) > 120:
+        raise HTTPException(422, f"Поле {field} должно содержать текст длиной от 1 до 120 символов")
+    return value.strip()
+
+def audit_change(db: Session, request: Request, action: str, target: str, details: str | None = None) -> None:
+    address = request.client.host if request.client else "не указан"
+    audit(db, getattr(request.state, "user", None), action, target, f"IP: {address}" + (f" · {details}" if details else ""))
+
 def context(request, **extra):
     session = request.cookies.get(cookie_name(SESSION_COOKIE), "") if getattr(request.state, "user", None) else ""
     token = request.cookies.get(cookie_name("csrf"))
@@ -253,8 +273,8 @@ def verify(request, token):
     if token != request.cookies.get(cookie_name("csrf")) or not valid_csrf_token(token, session):
         raise HTTPException(403,"Некорректный CSRF-токен")
 
-def page(request, name, **extra):
-    ctx, token = context(request, **extra); response = templates.TemplateResponse(request,name,ctx)
+def page(request, name, *, status_code=200, **extra):
+    ctx, token = context(request, **extra); response = templates.TemplateResponse(request,name,ctx,status_code=status_code)
     response.set_cookie(cookie_name("csrf"),token,httponly=True,samesite="strict",secure=settings.session_cookie_secure); return response
 
 def valid_address(value: str) -> bool:
@@ -263,7 +283,8 @@ def valid_address(value: str) -> bool:
 
 LOGIN_ERRORS = {"invalid": "Неверный логин или пароль", "throttled": "Слишком много попыток. Повторите позже"}
 
-@app.get("/login",response_class=HTMLResponse)
+@app.head("/login", response_class=HTMLResponse, include_in_schema=False)
+@app.get("/login", response_class=HTMLResponse)
 def login_page(request:Request,err:str=""):
     if not settings.auth_disabled:
         with SessionLocal() as db:
@@ -293,6 +314,10 @@ async def login(request:Request,username:str=Form(...),password:str=Form(...),cs
             record_login_failure(ip_key)
             return RedirectResponse("/login?err=invalid",303)
         clear_login_failures(key)
+        try:
+            validate_password(password, user.username)
+        except ValueError:
+            user.must_change_password = True
         token=create_session(db,user)
     safe_next = next.startswith("/") and not next.startswith("//") and "\\" not in next and not any(ord(char)<32 for char in next)
     destination = "/change-password" if user.must_change_password else (next if safe_next and next != "/logout" else "/")
@@ -331,11 +356,11 @@ def change_password(request:Request,current_password:str=Form(""),password:str=F
     else:
         try:user.password_hash=hash_password(password,user.username)
         except ValueError as exc:error=str(exc)
-    if error:return page(request,"change_password.html",title="Смена пароля",error=error)
+    if error:return page(request,"change_password.html",title="Смена пароля",error=error,status_code=422)
     user.must_change_password=False
     current_hash=token_hash(request.cookies.get(cookie_name(SESSION_COOKIE),""))
     db.query(UserSession).filter(UserSession.user_id==user.id,UserSession.token_hash!=current_hash,UserSession.revoked_at.is_(None)).update({UserSession.revoked_at:now()})
-    audit(db,user,"user.first_password_change",user.username);db.commit()
+    audit_change(db,request,"user.password_change",user.username);db.commit()
     return RedirectResponse("/",303)
 
 def serialize(device: Device, db:Session|None=None) -> dict:
@@ -463,7 +488,7 @@ def equipment_report_pdf(request:Request,db:Session=Depends(get_db)):
 def api_devices(request:Request,db:Session=Depends(get_db)): return [serialize(x,db) for x in db.scalars(scope_devices(select(Device),db,getattr(request.state,"user",None)).order_by(Device.name)).all()]
 
 @app.get("/api/devices/{device_id}/copy-template")
-def api_device_copy_template(device_id:int,request:Request,db:Session=Depends(get_db)):
+def api_device_copy_template(device_id:PathId,request:Request,db:Session=Depends(get_db)):
     device=require_visible_device(db,getattr(request.state,"user",None),device_id)
     catalog_model=device.catalog_model
     return {
@@ -503,21 +528,49 @@ async def api_create_firmware_source(request:Request,db:Session=Depends(get_db))
     domains=[str(x).strip().lower() for x in data.get("allowed_domains",[]) if str(x).strip()]
     from urllib.parse import urlparse
     if urlparse(url).hostname.lower() not in domains: return JSONResponse(status_code=422,content={"errors":{"allowed_domains":"Домен базового URL должен быть в списке разрешённых"}})
-    source=FirmwareSource(name=str(data.get("name","")).strip(),vendor=str(data.get("vendor","")).strip(),source_type=str(data.get("source_type","https")),base_url=url,allowed_domains=','.join(domains),config=json.dumps(data.get("config") or {},ensure_ascii=False),enabled=False,draft=True,last_status="Черновик")
+    source=FirmwareSource(name=input_name(data.get("name")),vendor=str(data.get("vendor","")).strip(),source_type=str(data.get("source_type","https")),base_url=url,allowed_domains=','.join(domains),config=json.dumps(data.get("config") or {},ensure_ascii=False),enabled=False,draft=True,last_status="Черновик")
     if not source.name or not source.vendor: return JSONResponse(status_code=422,content={"errors":{"name":"Укажите название и производителя"}})
     db.add(source)
+    audit_change(db, request, "source.create", source.name)
     try: db.commit()
     except IntegrityError: db.rollback(); return JSONResponse(status_code=422,content={"errors":{"name":"Источник с таким названием уже существует"}})
     db.refresh(source); return source_json(source,db)
 
 @app.post("/api/firmware-sources/{source_id}/test")
-async def api_test_firmware_source(source_id:int,request:Request,db:Session=Depends(get_db)):
+async def api_test_firmware_source(source_id:PathId,request:Request,db:Session=Depends(get_db)):
     data=await read_json_object(request); verify(request,data.get("csrf")); source=db.get(FirmwareSource,source_id)
     if not source: raise HTTPException(404,"Источник не найден")
     try: validate_firmware_source_url(source.base_url)
     except ValueError as exc: source.last_status="Ошибка"; source.last_error=str(exc); source.last_checked_at=__import__('datetime').datetime.now(__import__('datetime').timezone.utc); db.commit(); return JSONResponse(status_code=422,content={"ok":False,"error":str(exc)})
     source.last_status="Конфигурация допустима"; source.last_error=None; source.last_checked_at=__import__('datetime').datetime.now(__import__('datetime').timezone.utc); db.commit(); db.refresh(source)
     return {"ok":True,"message":"Источник проверен","source":source_json(source,db)}
+
+@app.post("/settings/sources/{source_id}/state")
+def change_source_state(source_id: PathId, request: Request, enabled: bool = Form(...), csrf: str = Form(...), db: Session = Depends(get_db)):
+    verify(request, csrf)
+    source = db.get(FirmwareSource, source_id)
+    if source is None:
+        raise HTTPException(404, "Источник не найден")
+    if enabled and source.draft:
+        raise HTTPException(409, "Черновик нельзя включить")
+    source.enabled = enabled
+    audit_change(db, request, "source.enable" if enabled else "source.disable", source.name)
+    db.commit()
+    return RedirectResponse("/settings?tab=sources", 303)
+
+@app.post("/settings/sources/{source_id}/delete")
+def delete_source(source_id: PathId, request: Request, csrf: str = Form(...), db: Session = Depends(get_db)):
+    verify(request, csrf)
+    source = db.get(FirmwareSource, source_id)
+    if source is None:
+        raise HTTPException(404, "Источник не найден")
+    linked_model = db.scalar(select(EquipmentModel.id).where(EquipmentModel.firmware_source_id == source_id).limit(1))
+    if source.builtin_provider or linked_model is not None:
+        raise HTTPException(409, "Нельзя удалить встроенный или используемый источник")
+    audit_change(db, request, "source.delete", source.name)
+    db.delete(source)
+    db.commit()
+    return RedirectResponse("/settings?tab=sources", 303)
 
 def folder_json(folder:EquipmentFolder,db:Session):
     return {"id":folder.id,"name":folder.name,"parent_id":folder.parent_id,"description":folder.description,"device_count":db.scalar(select(func.count(Device.id)).where(Device.folder_id==folder.id)) or 0,"child_count":db.scalar(select(func.count(EquipmentFolder.id)).where(EquipmentFolder.parent_id==folder.id)) or 0}
@@ -559,7 +612,7 @@ def api_folders(request:Request,db:Session=Depends(get_db)):
 
 @app.post("/api/folders",status_code=201)
 async def api_create_folder(request:Request,db:Session=Depends(get_db)):
-    data=await read_json_object(request); verify(request,data.get("csrf")); name=str(data.get("name","")).strip(); parent_id=data.get("parent_id")
+    data=await read_json_object(request); verify(request,data.get("csrf")); name=input_name(data.get("name")); parent_id=optional_db_id(data.get("parent_id"), "parent_id")
     if not name: return JSONResponse(status_code=422,content={"errors":{"name":"Укажите название каталога"}})
     if len(name)>120 or any(char in name for char in "<>&"): return JSONResponse(status_code=422,content={"errors":{"name":"Название содержит недопустимые символы"}})
     validate_folder_parent(db,parent_id)
@@ -568,10 +621,10 @@ async def api_create_folder(request:Request,db:Session=Depends(get_db)):
     folder=EquipmentFolder(name=name,parent_id=parent_id,description=str(data.get("description","")).strip() or None); db.add(folder); db.commit(); db.refresh(folder); return folder_json(folder,db)
 
 @app.patch("/api/folders/{folder_id}")
-async def api_update_folder(folder_id:int,request:Request,db:Session=Depends(get_db)):
+async def api_update_folder(folder_id:PathId,request:Request,db:Session=Depends(get_db)):
     data=await read_json_object(request); verify(request,data.get("csrf")); folder=db.get(EquipmentFolder,folder_id)
     if not folder: raise HTTPException(404,"Каталог не найден")
-    name=str(data.get("name",folder.name)).strip(); parent_id=data.get("parent_id",folder.parent_id)
+    name=input_name(data.get("name",folder.name)); parent_id=optional_db_id(data.get("parent_id",folder.parent_id), "parent_id")
     if not name: return JSONResponse(status_code=422,content={"errors":{"name":"Укажите название каталога"}})
     if len(name)>120 or any(char in name for char in "<>&"): return JSONResponse(status_code=422,content={"errors":{"name":"Название содержит недопустимые символы"}})
     validate_folder_parent(db,parent_id,folder_id)
@@ -583,10 +636,10 @@ async def api_update_folder(folder_id:int,request:Request,db:Session=Depends(get
     folder.name=name; folder.parent_id=parent_id; db.commit(); db.refresh(folder); return folder_json(folder,db)
 
 @app.delete("/api/folders/{folder_id}")
-async def api_delete_folder(folder_id:int,request:Request,db:Session=Depends(get_db)):
+async def api_delete_folder(folder_id:PathId,request:Request,db:Session=Depends(get_db)):
     data=await read_json_object(request); verify(request,data.get("csrf")); folder=db.get(EquipmentFolder,folder_id)
     if not folder: raise HTTPException(404,"Каталог не найден")
-    target_id=data.get("move_to_folder_id",folder.parent_id)
+    target_id=optional_db_id(data.get("move_to_folder_id",folder.parent_id), "move_to_folder_id")
     if target_id is not None and not db.get(EquipmentFolder,target_id): raise HTTPException(404,"Целевой каталог не найден")
     if target_id==folder_id or target_id in folder_descendant_ids(db,folder_id): raise HTTPException(422,"Нельзя переместить содержимое в удаляемый каталог или его потомка")
     try:
@@ -599,11 +652,15 @@ async def api_delete_folder(folder_id:int,request:Request,db:Session=Depends(get
 
 @app.post("/api/devices/move")
 async def api_move_devices(request:Request,db:Session=Depends(get_db)):
-    data=await read_json_object(request); verify(request,data.get("csrf")); folder_id=data.get("folder_id"); ids=data.get("device_ids") or []
+    data=await read_json_object(request); verify(request,data.get("csrf")); folder_id=optional_db_id(data.get("folder_id"), "folder_id"); ids=data.get("device_ids")
     if folder_id is not None and not db.get(EquipmentFolder,folder_id): raise HTTPException(404,"Каталог не найден")
     if not isinstance(ids,list) or not ids: return JSONResponse(status_code=422,content={"error":"Выберите оборудование"})
+    try:
+        ids = {parse_db_id(value) for value in ids}
+    except ValueError as exc:
+        raise HTTPException(422, "Некорректный идентификатор устройства") from exc
     devices=db.scalars(select(Device).where(Device.id.in_(ids))).all()
-    if len(devices)!=len(set(ids)): raise HTTPException(404,"Часть устройств не найдена")
+    if len(devices)!=len(ids): raise HTTPException(404,"Часть устройств не найдена")
     for device in devices: device.folder_id=folder_id
     db.commit(); return {"ok":True,"moved":len(devices)}
 
@@ -614,37 +671,37 @@ def api_vendors(include_disabled:bool=False,db:Session=Depends(get_db)):
     return [vendor_json(x) for x in db.scalars(stmt).all()]
 
 @app.get("/api/vendors/{vendor_id}/models")
-def api_vendor_models(vendor_id:int,include_disabled:bool=False,db:Session=Depends(get_db)):
+def api_vendor_models(vendor_id:PathId,include_disabled:bool=False,db:Session=Depends(get_db)):
     if not db.get(EquipmentVendor,vendor_id): raise HTTPException(404,"Производитель не найден")
     stmt=select(EquipmentModel).where(EquipmentModel.vendor_id==vendor_id).order_by(EquipmentModel.name)
     if not include_disabled: stmt=stmt.where(EquipmentModel.enabled.is_(True))
     return [model_json(x) for x in db.scalars(stmt).all()]
 
 @app.post("/api/vendors/{vendor_id}/models",status_code=201)
-async def api_add_model(vendor_id:int,request:Request,db:Session=Depends(get_db)):
+async def api_add_model(vendor_id:PathId,request:Request,db:Session=Depends(get_db)):
     data=await read_json_object(request); verify(request,data.get("csrf")); vendor=db.get(EquipmentVendor,vendor_id)
     if not vendor: raise HTTPException(404,"Производитель не найден")
-    name=str(data.get("name","")).strip()
+    name=input_name(data.get("name"))
     if not name: return JSONResponse(status_code=422,content={"errors":{"name":"Укажите название модели"}})
     device_type=str(data.get("device_type","Коммутатор")).strip()
     if device_type not in {"Коммутатор","Маршрутизатор"}: return JSONResponse(status_code=422,content={"errors":{"device_type":"Выберите тип оборудования"}})
-    source_id=data.get("firmware_source_id")
-    if source_id and not db.get(FirmwareSource,int(source_id)): return JSONResponse(status_code=422,content={"errors":{"firmware_source_id":"Источник не найден"}})
+    source_id=optional_db_id(data.get("firmware_source_id"), "firmware_source_id")
+    if source_id and not db.get(FirmwareSource,source_id): return JSONResponse(status_code=422,content={"errors":{"firmware_source_id":"Источник не найден"}})
     method=str(data.get("installed_version_method","manual"))
     if method not in {"manual","snmp"}: return JSONResponse(status_code=422,content={"errors":{"installed_version_method":"Выберите способ получения версии"}})
     try:version_oid,version_pattern=validate_version_settings(data.get("version_oid"),data.get("installed_version_pattern"))
     except ValueError as exc:return JSONResponse(status_code=422,content={"errors":{"version_oid":str(exc)}})
-    model=EquipmentModel(vendor_id=vendor_id,name=name,normalized_name=name.upper(),enabled=True,snmp_profile=None,device_type=device_type,firmware_source_id=int(source_id) if source_id else None,installed_version_method=method,version_oid=version_oid,installed_version_pattern=version_pattern,latest_check_status="Источник не настроен" if not source_id else "Не проверялся"); db.add(model)
+    model=EquipmentModel(vendor_id=vendor_id,name=name,normalized_name=name.upper(),enabled=True,snmp_profile=None,device_type=device_type,firmware_source_id=source_id,installed_version_method=method,version_oid=version_oid,installed_version_pattern=version_pattern,latest_check_status="Источник не настроен" if not source_id else "Не проверялся"); db.add(model)
     try: db.commit()
     except IntegrityError: db.rollback(); return JSONResponse(status_code=422,content={"errors":{"name":"Такая модель уже существует"}})
     db.refresh(model); return model_json(model)
 
 @app.patch("/api/models/{model_id}")
-async def api_update_model(model_id:int,request:Request,db:Session=Depends(get_db)):
+async def api_update_model(model_id:PathId,request:Request,db:Session=Depends(get_db)):
     data=await read_json_object(request); verify(request,data.get("csrf")); model=db.get(EquipmentModel,model_id)
     if not model: raise HTTPException(404,"Модель не найдена")
     if "name" in data:
-        name=str(data["name"]).strip()
+        name=input_name(data["name"])
         if not name: return JSONResponse(status_code=422,content={"errors":{"name":"Укажите название модели"}})
         model.name=name; model.normalized_name=name.upper()
     if "device_type" in data:
@@ -660,7 +717,7 @@ async def api_update_model(model_id:int,request:Request,db:Session=Depends(get_d
     db.refresh(model); return model_json(model)
 
 @app.post("/api/models/{model_id}/check-firmware")
-async def api_check_model_firmware(model_id:int,request:Request,db:Session=Depends(get_db)):
+async def api_check_model_firmware(model_id:PathId,request:Request,db:Session=Depends(get_db)):
     data=await read_json_object(request); verify(request,data.get("csrf")); model=db.get(EquipmentModel,model_id)
     if not model: raise HTTPException(404,"Модель не найдена")
     await check_model_source(db,model); db.refresh(model)
@@ -668,7 +725,7 @@ async def api_check_model_firmware(model_id:int,request:Request,db:Session=Depen
     return {"ok":model.latest_check_status not in {"Ошибка проверки производителя","Источник не настроен","Требуется уточнить модель"},"message":f"Проверка завершена: {model.latest_check_status}","model":model_json(model),"latest_version":release.version if release else None}
 
 @app.delete("/api/models/{model_id}")
-async def api_delete_model(model_id:int,request:Request,db:Session=Depends(get_db)):
+async def api_delete_model(model_id:PathId,request:Request,db:Session=Depends(get_db)):
     data=await read_json_object(request); verify(request,data.get("csrf")); model=db.get(EquipmentModel,model_id)
     if not model: raise HTTPException(404,"Модель не найдена")
     if db.scalar(select(Device.id).where(Device.catalog_model_id==model_id)):
@@ -701,13 +758,14 @@ def api_create_device(data:DeviceCreate,request:Request,db:Session=Depends(get_d
     return serialize(device,db)
 
 @app.delete("/api/devices/{device_id}")
-async def api_delete_device(device_id:int,request:Request,db:Session=Depends(get_db)):
+async def api_delete_device(device_id:PathId,request:Request,db:Session=Depends(get_db)):
     payload=await read_json_object(request); verify(request,payload.get("csrf")); device=db.get(Device,device_id)
     if not device: raise HTTPException(404,"Устройство не найдено")
+    audit_change(db, request, "device.delete", device.name)
     db.delete(device); db.commit(); return {"ok":True}
 
 @app.post("/api/devices/{device_id}/check-firmware",response_model=DeviceOut)
-async def api_check_firmware(device_id:int,request:Request,db:Session=Depends(get_db)):
+async def api_check_firmware(device_id:PathId,request:Request,db:Session=Depends(get_db)):
     payload=await read_json_object(request); verify(request,payload.get("csrf"))
     if set(payload)-{"csrf"}: return JSONResponse(status_code=422,content={"error":"Параметры источника задаются только в справочнике моделей"})
     device=db.get(Device,device_id)
@@ -718,7 +776,7 @@ async def api_check_firmware(device_id:int,request:Request,db:Session=Depends(ge
     return serialize(device,db)
 
 @app.patch("/api/devices/{device_id}/versions",response_model=DeviceOut)
-async def api_update_manual_versions(device_id:int,request:Request,db:Session=Depends(get_db)):
+async def api_update_manual_versions(device_id:PathId,request:Request,db:Session=Depends(get_db)):
     data=await read_json_object(request); verify(request,data.get("csrf")); device=db.get(Device,device_id)
     if not device: raise HTTPException(404,"Устройство не найдено")
     if device.installed_version_source!="manual": return JSONResponse(status_code=409,content={"error":"Версия этого устройства получается по SNMP"})
@@ -732,7 +790,7 @@ async def api_update_manual_versions(device_id:int,request:Request,db:Session=De
     return serialize(device,db)
 
 @app.post("/api/devices/{device_id}/adopt-latest-version",response_model=DeviceOut)
-async def api_adopt_latest_version(device_id:int,request:Request,db:Session=Depends(get_db)):
+async def api_adopt_latest_version(device_id:PathId,request:Request,db:Session=Depends(get_db)):
     data=await read_json_object(request); verify(request,data.get("csrf")); device=db.get(Device,device_id)
     if not device: raise HTTPException(404,"Устройство не найдено")
     if set(data)-{"csrf"}: return JSONResponse(status_code=422,content={"error":"Версия выбирается из последней проверки производителя"})
@@ -749,7 +807,7 @@ async def api_adopt_latest_version(device_id:int,request:Request,db:Session=Depe
 
 @app.get("/devices/new",response_class=HTMLResponse)
 @app.get("/devices/{device_id}/edit",response_class=HTMLResponse)
-def device_form(request:Request,device_id:int|None=None,db:Session=Depends(get_db)):
+def device_form(request:Request,device_id:DbId|None=None,db:Session=Depends(get_db)):
     device=db.get(Device,device_id) if device_id else None; return page(request,"device_form.html",device=device,profiles=db.scalars(select(ConnectionProfile)).all())
 
 @app.post("/devices/save")
@@ -759,11 +817,11 @@ def save_device(request:Request,csrf:str=Form(...),device_id:str=Form(""),name:s
     if official_url:
         try: validate_public_url(official_url)
         except ValueError as exc: raise HTTPException(422,str(exc))
-    device=db.get(Device,int(device_id)) if device_id else Device()
+    device=db.get(Device,optional_db_id(device_id, "device_id")) if device_id else Device()
     if device_id and not device: raise HTTPException(404,"Устройство не найдено")
     if icon_type not in {"switch","router"}: raise HTTPException(422,"Выберите тип иконки оборудования")
     if acquisition_method not in {"manual","snmp"}: raise HTTPException(422,"Выберите способ получения установленной версии")
-    selected_profile=db.get(ConnectionProfile,int(profile_id)) if profile_id else None
+    selected_profile=db.get(ConnectionProfile,optional_db_id(profile_id, "profile_id")) if profile_id else None
     if profile_id and not selected_profile: raise HTTPException(422,"Профиль подключения не найден")
     encrypted=device.credentials_encrypted
     if acquisition_method=="snmp" and not selected_profile:
@@ -799,13 +857,14 @@ def save_device(request:Request,csrf:str=Form(...),device_id:str=Form(""),name:s
     db.add(device); db.commit(); return RedirectResponse("/",303)
 
 @app.post("/devices/{device_id}/delete")
-def delete_device(device_id:int,request:Request,csrf:str=Form(...),db:Session=Depends(get_db)):
+def delete_device(device_id:PathId,request:Request,csrf:str=Form(...),db:Session=Depends(get_db)):
     verify(request,csrf); device=db.get(Device,device_id)
     if not device: raise HTTPException(404)
+    audit_change(db, request, "device.delete", device.name)
     db.delete(device); db.commit(); return RedirectResponse("/",303)
 
 @app.post("/devices/{device_id}/check")
-async def run_check(device_id:int,request:Request,csrf:str=Form(...),db:Session=Depends(get_db)):
+async def run_check(device_id:PathId,request:Request,csrf:str=Form(...),db:Session=Depends(get_db)):
     verify(request,csrf); device=db.get(Device,device_id)
     if not device: raise HTTPException(404)
     if device.installed_version_source=="snmp": await poll_installed_version(db,device)
@@ -814,7 +873,7 @@ async def run_check(device_id:int,request:Request,csrf:str=Form(...),db:Session=
     return RedirectResponse("/",303)
 
 @app.post("/devices/{device_id}/connection")
-async def connection(device_id:int,request:Request,csrf:str=Form(...),db:Session=Depends(get_db)):
+async def connection(device_id:PathId,request:Request,csrf:str=Form(...),db:Session=Depends(get_db)):
     verify(request,csrf); device=db.get(Device,device_id)
     if not device: raise HTTPException(404)
     ok,message=await ping_address(device.ip_address)
@@ -856,6 +915,7 @@ async def api_save_smtp_settings(request:Request,db:Session=Depends(get_db)):
     data=await read_json_object(request);verify(request,data.get("csrf"))
     if not mailer.DEFAULT_CONFIG.keys() <= data.keys():
         raise HTTPException(422,"Передайте полный набор настроек SMTP")
+    audit_change(db, request, "settings.smtp.update", "SMTP")
     try:result=mailer.save_smtp_config(db,data)
     except ValueError as exc:return JSONResponse(status_code=422,content={"error":str(exc)})
     except RuntimeError:return JSONResponse(status_code=503,content={"error":"Шифрование секретов не настроено"})
@@ -884,6 +944,7 @@ async def api_save_automation(request:Request,db:Session=Depends(get_db)):
         item=db.get(ApplicationSetting,key)
         if item:item.value=value
         else:db.add(ApplicationSetting(key=key,value=value))
+    audit_change(db, request, "settings.automation.update", "Расписание проверок")
     db.commit();configure_automation(request.app,enabled,check_time)
     job=request.app.state.scheduler.get_job("firmware-checks")
     return {"ok":True,"enabled":enabled,"time":check_time,"next_run_time":job.next_run_time.isoformat() if job and job.next_run_time else None,"message":"Настройки автопроверки сохранены"}
@@ -918,7 +979,7 @@ async def api_create_connection_profile(request:Request,db:Session=Depends(get_d
     db.refresh(profile);return profile_payload(profile)
 
 @app.patch("/api/connection-profiles/{profile_id}")
-async def api_update_connection_profile(profile_id:int,request:Request,db:Session=Depends(get_db)):
+async def api_update_connection_profile(profile_id:PathId,request:Request,db:Session=Depends(get_db)):
     data=await read_json_object(request);verify(request,data.get("csrf"));profile=db.get(ConnectionProfile,profile_id)
     if not profile:raise HTTPException(404,"Профиль подключения не найден")
     try:apply_profile_data(profile,data)
@@ -929,11 +990,12 @@ async def api_update_connection_profile(profile_id:int,request:Request,db:Sessio
     db.refresh(profile);return profile_payload(profile)
 
 @app.delete("/api/connection-profiles/{profile_id}")
-async def api_delete_connection_profile(profile_id:int,request:Request,db:Session=Depends(get_db)):
+async def api_delete_connection_profile(profile_id:PathId,request:Request,db:Session=Depends(get_db)):
     data=await read_json_object(request); verify(request,data.get("csrf")); profile=db.get(ConnectionProfile,profile_id)
     if not profile: raise HTTPException(404,"Профиль подключения не найден")
     used=db.scalar(select(func.count(Device.id)).where(Device.profile_id==profile_id)) or 0
     if used:return JSONResponse(status_code=409,content={"error":f"Невозможно удалить профиль: он используется устройствами — {used}. Сначала назначьте им другой профиль."})
+    audit_change(db, request, "connection_profile.delete", profile.name)
     db.delete(profile);db.commit();return {"ok":True,"message":"Профиль подключения удалён"}
 
 @app.get("/notifications")
@@ -951,13 +1013,13 @@ async def notifications_clear_read(request:Request,db:Session=Depends(get_db)):
     data=await read_json_object(request);verify(request,data.get("csrf"));result=db.execute(delete(FirmwareEvent).where(FirmwareEvent.read_at.is_not(None)));db.commit();return {"ok":True,"deleted":result.rowcount,"message":"Прочитанные уведомления очищены"}
 
 @app.post("/api/notifications/{event_id}/read")
-async def notification_read(event_id:int,request:Request,db:Session=Depends(get_db)):
+async def notification_read(event_id:PathId,request:Request,db:Session=Depends(get_db)):
     data=await read_json_object(request);verify(request,data.get("csrf"));event=db.get(FirmwareEvent,event_id)
     if not event:raise HTTPException(404,"Уведомление не найдено")
     event.read_at=now();db.commit();return {"ok":True}
 
 @app.delete("/api/notifications/{event_id}")
-async def notification_delete(event_id:int,request:Request,db:Session=Depends(get_db)):
+async def notification_delete(event_id:PathId,request:Request,db:Session=Depends(get_db)):
     data=await read_json_object(request);verify(request,data.get("csrf"));event=db.get(FirmwareEvent,event_id)
     if not event:raise HTTPException(404,"Уведомление не найдено")
     db.delete(event);db.commit();return {"ok":True,"message":"Уведомление удалено"}
@@ -966,12 +1028,19 @@ async def notification_delete(event_id:int,request:Request,db:Session=Depends(ge
 def users_page(request:Request,db:Session=Depends(get_db)):
     return page(request,"users.html",title="Пользователи",users=db.scalars(select(User).order_by(User.username)).all(),folders=db.scalars(select(EquipmentFolder).order_by(EquipmentFolder.name)).all(),user_folder_ids={user.id:set(db.scalars(select(UserFolderAccess.folder_id).where(UserFolderAccess.user_id==user.id)).all()) for user in db.scalars(select(User)).all()},active_admins=active_admin_count(db),is_system_admin=is_system_admin)
 
+@app.get("/users/audit", response_class=HTMLResponse)
+def admin_audit_page(request: Request, db: Session = Depends(get_db)):
+    rows = db.execute(select(AdminAuditLog, User.username)
+                      .outerjoin(User, User.id == AdminAuditLog.actor_user_id)
+                      .order_by(AdminAuditLog.id.desc()).limit(200)).all()
+    return page(request, "admin_audit.html", title="Журнал действий", rows=rows)
+
 def user_payload(user:User,db:Session):
     return {"id":user.id,"username":user.username,"display_name":user.display_name,"role":user.role,"active":user.active,"folder_ids":sorted(db.scalars(select(UserFolderAccess.folder_id).where(UserFolderAccess.user_id==user.id)).all()),"last_login_at":user.last_login_at.isoformat() if user.last_login_at else None}
 
 @app.post("/api/users",status_code=201)
 async def create_user(request:Request,db:Session=Depends(get_db)):
-    data=await read_json_object(request);verify(request,data.get("csrf"));username=normalize_username(str(data.get("username","")));display_name=str(data.get("display_name","")).strip();role=str(data.get("role","viewer"));password=str(data.get("password",""));errors={}
+    data=await read_json_object(request);verify(request,data.get("csrf"));username=normalize_username(input_name(data.get("username"), "username"));display_name=input_name(data.get("display_name"), "display_name");role=str(data.get("role","viewer"));password=str(data.get("password",""));errors={}
     if not username or len(username)>80:errors["username"]="Укажите корректный логин"
     if not display_name or len(display_name)>120:errors["display_name"]="Укажите имя пользователя"
     if role not in {"admin","viewer"}:errors["role"]="Выберите роль"
@@ -982,10 +1051,17 @@ async def create_user(request:Request,db:Session=Depends(get_db)):
     except ValueError as exc:errors["folder_ids"]=str(exc);folder_ids=set()
     if errors:return JSONResponse({"errors":errors},422)
     must_change_password=bool(data.get("must_change_password",False))
-    user=User(username=username,display_name=display_name,password_hash=password_hash,role=role,active=True,must_change_password=must_change_password);db.add(user);db.flush();replace_user_folders(db,user,folder_ids);audit(db,request.state.user,"user.create",username,f"role={role}; folders={sorted(folder_ids)}; must_change_password={must_change_password}");db.commit();db.refresh(user);return user_payload(user,db)
+    user=User(username=username,display_name=display_name,password_hash=password_hash,role=role,active=True,must_change_password=must_change_password)
+    db.add(user)
+    db.flush()
+    replace_user_folders(db,user,folder_ids)
+    audit_change(db,request,"user.create",username,f"Роль: {role} · Каталоги: {sorted(folder_ids)} · Смена пароля: {must_change_password}")
+    db.commit()
+    db.refresh(user)
+    return user_payload(user,db)
 
 @app.patch("/api/users/{user_id}")
-async def update_user(user_id:int,request:Request,db:Session=Depends(get_db)):
+async def update_user(user_id:PathId,request:Request,db:Session=Depends(get_db)):
     data=await read_json_object(request);verify(request,data.get("csrf"));user=db.get(User,user_id)
     if not user:raise HTTPException(404,"Пользователь не найден")
     role=data.get("role",user.role);active=bool(data.get("active",user.active))
@@ -997,25 +1073,33 @@ async def update_user(user_id:int,request:Request,db:Session=Depends(get_db)):
     except ValueError as exc:return JSONResponse({"error":str(exc)},422)
     user.role=role;user.active=active;replace_user_folders(db,user,folder_ids)
     if "display_name" in data:
-        name=str(data["display_name"]).strip()
+        name=input_name(data["display_name"], "display_name")
         if not name:return JSONResponse({"error":"Имя не может быть пустым"},422)
         user.display_name=name[:120]
     db.query(UserSession).filter(UserSession.user_id==user.id,UserSession.revoked_at.is_(None)).update({UserSession.revoked_at:now()})
-    audit(db,request.state.user,"user.update",user.username,f"role={role}; active={active}; folders={sorted(folder_ids)}");db.commit();db.refresh(user);return user_payload(user,db)
+    audit_change(db,request,"user.update",user.username,f"Роль: {role} · Активен: {active} · Каталоги: {sorted(folder_ids)}")
+    db.commit()
+    db.refresh(user)
+    return user_payload(user,db)
 
 @app.post("/api/users/{user_id}/reset-password")
-async def reset_user_password(user_id:int,request:Request,db:Session=Depends(get_db)):
+async def reset_user_password(user_id:PathId,request:Request,db:Session=Depends(get_db)):
     data=await read_json_object(request);verify(request,data.get("csrf"));user=db.get(User,user_id)
     if not user:raise HTTPException(404,"Пользователь не найден")
     try:user.password_hash=hash_password(str(data.get("password","")),user.username)
     except ValueError as exc:return JSONResponse({"error":str(exc)},422)
     db.query(UserSession).filter(UserSession.user_id==user.id,UserSession.revoked_at.is_(None)).update({UserSession.revoked_at:now()})
-    audit(db,request.state.user,"user.password_reset",user.username);db.commit();return {"ok":True}
+    audit_change(db,request,"user.password_reset",user.username)
+    db.commit()
+    return {"ok":True}
 
 @app.delete("/api/users/{user_id}")
-async def delete_user(user_id:int,request:Request,db:Session=Depends(get_db)):
+async def delete_user(user_id:PathId,request:Request,db:Session=Depends(get_db)):
     data=await read_json_object(request);verify(request,data.get("csrf"));user=db.get(User,user_id)
     if not user:raise HTTPException(404,"Пользователь не найден")
     if user.id==request.state.user.id:return JSONResponse({"error":"Нельзя удалить текущую учётную запись"},409)
     if user.role=="admin" and user.active and active_admin_count(db)<=1:return JSONResponse({"error":"В системе должен остаться хотя бы один активный администратор"},409)
-    username=user.username;db.delete(user);audit(db,request.state.user,"user.delete",username);db.commit();return {"ok":True}
+    audit_change(db,request,"user.delete",user.username)
+    db.delete(user)
+    db.commit()
+    return {"ok":True}

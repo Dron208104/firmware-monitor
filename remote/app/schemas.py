@@ -1,14 +1,24 @@
-from typing import Literal
+from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
+
+MAX_DB_ID = 2**63 - 1
+DbId = Annotated[int, Field(gt=0, le=MAX_DB_ID)]
+
+def parse_db_id(value: object) -> int:
+    if isinstance(value, str) and value.isascii() and value.isdecimal() and len(value) <= 19:
+        value = int(value)
+    if type(value) is not int or not 1 <= value <= MAX_DB_ID:
+        raise ValueError("Некорректный идентификатор")
+    return value
 
 class DeviceCreate(BaseModel):
     model_config = ConfigDict(extra="forbid")
     csrf: str
     name: str = Field(max_length=120)
     address: str = Field(max_length=45)
-    vendor_id: int | None = None
-    model_id: int | None = None
+    vendor_id: DbId | None = None
+    model_id: DbId | None = None
     custom_model: str | None = Field(default=None, max_length=120)
     icon_type: Literal["switch", "router"] = "switch"
     version_source: str = "snmp"
@@ -24,8 +34,8 @@ class DeviceCreate(BaseModel):
     privacy_protocol: str | None = None
     privacy_password: str | None = None
     installed_version: str | None = Field(default=None, max_length=120)
-    folder_id: int | None = None
-    profile_id: int | None = None
+    folder_id: DbId | None = None
+    profile_id: DbId | None = None
     hardware_revision: str | None = Field(default=None, max_length=20)
 
     @field_validator("folder_id", "profile_id", mode="before")

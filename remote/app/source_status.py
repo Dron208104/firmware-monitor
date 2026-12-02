@@ -2,6 +2,8 @@
 
 
 def source_status_view(source) -> tuple[str, str]:
+    if source.enabled is False and not source.draft:
+        return "Отключён", "off"
     status = (source.last_status or "").strip().casefold()
     if not source.last_checked_at or status in {"", "не проверялся", "не проверен", "черновик", "требуется проверка"}:
         return "Не проверен", "off"
