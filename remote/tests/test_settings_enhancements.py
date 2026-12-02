@@ -140,6 +140,9 @@ def test_smtp_save_test_delivery_and_secret_masking(isolated_client, monkeypatch
     config = {"enabled": True, "host": "smtp.example.com", "port": 587, "encryption": "starttls", "username": "mailer", "password": "smtp-private-password", "sender_email": "monitor@example.com", "sender_name": "Firmware Monitor", "recipients": "one@example.com, TWO@Example.com", "event_types": ["new_firmware", "source_error"], "reminder_count": 3}
     saved = client.post("/api/settings/smtp", json={"csrf": token(client), **config})
     assert saved.status_code == 200, saved.text
+    incomplete = client.post("/api/settings/smtp", json={"csrf": token(client)})
+    assert incomplete.status_code == 422
+    assert client.get("/api/settings/smtp").json() == saved.json()["settings"]
     assert "smtp-private-password" not in saved.text
     assert saved.json()["settings"]["recipients"] == ["one@example.com", "TWO@example.com"]
     assert saved.json()["settings"]["reminder_count"] == 3

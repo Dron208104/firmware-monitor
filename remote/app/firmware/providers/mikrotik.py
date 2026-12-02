@@ -3,7 +3,7 @@ from html import unescape
 import re
 import httpx
 from ...config import settings
-from .base import FirmwareProvider, FirmwareResult
+from .base import FirmwareProvider, FirmwareResult, fetch_limited
 
 
 class MikrotikFirmwareProvider(FirmwareProvider):
@@ -21,15 +21,10 @@ class MikrotikFirmwareProvider(FirmwareProvider):
 
     async def fetch(self, vendor, model):
         url = model.firmware_page_url
-        self.validate_source(url)
         architecture = (model.architecture or "arm").lower()
         timeout = httpx.Timeout(settings.request_timeout_seconds, connect=min(5, settings.request_timeout_seconds))
-        async with httpx.AsyncClient(timeout=timeout, follow_redirects=False, headers={"User-Agent": "Firmware Monitor/1.0"}) as client:
-            response = await client.get(url)
-            response.raise_for_status()
-            if len(response.content) > settings.max_response_bytes:
-                raise ValueError("Ответ официального источника слишком велик")
-        found = self.parse(response.text, architecture)
+        content, _, _, encoding = await fetch_limited(url, self.validate_source, max_redirects=0)
+        found = self.parse(content.decode(encoding or "utf-8", errors="replace"), architecture)
         checked = datetime.now(timezone.utc)
         if not found:
             return FirmwareResult(vendor.name, model.name, None, None, url, None, None, None, checked, "Ошибка проверки производителя", "На официальной странице не найдена long-term версия RouterOS")

@@ -30,12 +30,41 @@ def test_dynamic_responses_have_security_and_private_cache_headers():
     assert response.headers["cross-origin-resource-policy"]=="same-origin"
     assert response.headers["x-permitted-cross-domain-policies"]=="none"
 
+def test_unauthenticated_api_response_has_security_headers(monkeypatch):
+    monkeypatch.setattr(settings, "auth_disabled", False)
+    with TestClient(app) as client:
+        response = client.get("/api/devices")
+    assert response.status_code == 401
+    assert response.headers["cache-control"] == "no-store"
+    assert response.headers["x-content-type-options"] == "nosniff"
+
+@pytest.mark.parametrize(("content", "media_type", "expected"), [
+    ("", "application/json", 400),
+    ("[]", "application/json", 422),
+    ("{}", "text/plain", 415),
+])
+def test_json_endpoint_returns_client_error_for_invalid_body(monkeypatch, content, media_type, expected):
+    monkeypatch.setattr(settings, "auth_disabled", True)
+    with TestClient(app) as client:
+        response = client.post("/api/session/touch", content=content, headers={"content-type": media_type})
+    assert response.status_code == expected
+    assert "detail" in response.json()
+
+def test_csrf_token_is_bound_to_its_session():
+    from app.security import csrf_token, valid_csrf_token
+
+    token = csrf_token("session-one")
+    assert valid_csrf_token(token, "session-one")
+    assert not valid_csrf_token(token, "session-two")
+    assert not valid_csrf_token(token)
+
 
 def test_hsts_is_only_enabled_for_secure_cookie_configuration(monkeypatch):
     monkeypatch.setattr(settings,"session_cookie_secure",True)
     with TestClient(app) as client:
         response=client.get("/login")
-    assert response.headers["strict-transport-security"].startswith("max-age=31536000")
+    assert response.headers["strict-transport-security"] == f"max-age={settings.hsts_max_age}"
+    assert "__Host-csrf=" in response.headers["set-cookie"] and "Secure" in response.headers["set-cookie"]
 
 
 def test_unknown_account_still_runs_password_verification(monkeypatch):

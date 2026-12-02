@@ -13,6 +13,9 @@ from .config import settings
 from .models import AdminAuditLog, User, UserSession
 
 SESSION_COOKIE = "firmware_session"
+MIN_PASSWORD_LENGTH = 12
+MAX_PASSWORD_LENGTH = 256
+_common_passwords = {"password", "password123", "password1234", "qwertyuiop", "qwerty123456", "123456789012", "1234567890123456"}
 _hasher = PasswordHasher(time_cost=3, memory_cost=65536, parallelism=4)
 _dummy_password_hash = _hasher.hash(secrets.token_urlsafe(32))
 _attempts: OrderedDict[str, deque[datetime]] = OrderedDict()
@@ -25,9 +28,12 @@ def utcnow() -> datetime:
 def normalize_username(value: str) -> str:
     return value.strip().lower()
 
-def hash_password(password: str) -> str:
-    if len(password) < 8:
-        raise ValueError("Пароль должен содержать не менее 8 символов")
+def hash_password(password: str, username: str = "") -> str:
+    if not MIN_PASSWORD_LENGTH <= len(password) <= MAX_PASSWORD_LENGTH:
+        raise ValueError(f"Пароль должен содержать от {MIN_PASSWORD_LENGTH} до {MAX_PASSWORD_LENGTH} символов")
+    normalized = password.strip().casefold()
+    if normalized in _common_passwords or normalized == username.casefold():
+        raise ValueError("Выберите пароль, который не совпадает с логином или распространённым паролем")
     return _hasher.hash(password)
 
 def verify_password(password_hash: str, password: str) -> bool:
@@ -79,7 +85,7 @@ def revoke_session(db: Session, raw: str | None) -> None:
 def rate_key(ip: str, username: str) -> str:
     return f"{ip}:{normalize_username(username)}"
 
-def login_allowed(key: str) -> bool:
+def login_allowed(key: str, limit: int = 5) -> bool:
     cutoff = utcnow()-timedelta(minutes=15)
     with _attempts_lock:
         attempts = _attempts.get(key)
@@ -91,7 +97,7 @@ def login_allowed(key: str) -> bool:
             _attempts.pop(key, None)
             return True
         _attempts.move_to_end(key)
-        return len(attempts) < 5
+        return len(attempts) < limit
 
 def record_login_failure(key: str) -> None:
     with _attempts_lock:
@@ -117,6 +123,6 @@ def audit(db: Session, actor: User | None, action: str, target: str, details: st
 def create_initial_admin(db: Session) -> bool:
     if not settings.initial_admin_username or not settings.initial_admin_password or db.scalar(select(func.count(User.id))):
         return False
-    db.add(User(username=normalize_username(settings.initial_admin_username), display_name=settings.initial_admin_username.strip(), password_hash=hash_password(settings.initial_admin_password), role="admin", active=True))
+    db.add(User(username=normalize_username(settings.initial_admin_username), display_name=settings.initial_admin_username.strip(), password_hash=hash_password(settings.initial_admin_password, normalize_username(settings.initial_admin_username)), role="admin", active=True))
     db.commit()
     return True

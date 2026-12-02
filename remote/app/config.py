@@ -1,4 +1,5 @@
 from pydantic_settings import BaseSettings, SettingsConfigDict
+from pydantic import Field
 
 class Settings(BaseSettings):
     app_name: str = "Firmware Monitor"
@@ -15,6 +16,7 @@ class Settings(BaseSettings):
     session_lifetime_hours: int = 12
     session_inactivity_minutes: int = 15
     session_cookie_secure: bool = False
+    hsts_max_age: int = Field(default=300, ge=0)
     initial_admin_username: str = ""
     initial_admin_password: str = ""
     auth_disabled: bool = False

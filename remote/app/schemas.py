@@ -15,7 +15,7 @@ class DeviceCreate(BaseModel):
     snmp_version: str = "2c"
     snmp_port: int = 161
     community: str | None = None
-    description: str | None = None
+    description: str | None = Field(default=None, max_length=1000)
     auto_check: bool = True
     snmpv3_username: str | None = None
     security_level: str | None = None

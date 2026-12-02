@@ -126,7 +126,7 @@ def test_admin_can_assign_viewer_folders(monkeypatch):
         folder=EquipmentFolder(name="Офис");db.add(folder);db.commit();db.refresh(folder);folder_id=folder.id
     with TestClient(app) as client:
         login(client);csrf=client.cookies["csrf"]
-        created=client.post("/api/users",json={"csrf":csrf,"username":"limited","display_name":"Limited","role":"viewer","password":"Password88","folder_ids":[folder_id]})
+        created=client.post("/api/users",json={"csrf":csrf,"username":"limited","display_name":"Limited","role":"viewer","password":"Password88!Test","folder_ids":[folder_id]})
         assert created.status_code==201 and created.json()["folder_ids"]==[folder_id]
         user_id=created.json()["id"]
         cleared=client.patch(f"/api/users/{user_id}",json={"csrf":csrf,"folder_ids":[]})
@@ -158,7 +158,7 @@ def test_password_change_uses_application_dialog_not_browser_prompt():
     assert 'name="confirmation"' in html
     assert "password!==confirmation" in js
     assert "prompt(" not in js
-    assert 'minlength="8"' in html and "password.length<8" in js
+    assert 'minlength="12"' in html and "Array.from(password).length<12" in js
 
 
 def test_all_user_dialogs_share_application_style_and_no_browser_confirm():
@@ -170,20 +170,20 @@ def test_all_user_dialogs_share_application_style_and_no_browser_confirm():
     assert "FirmwareDialog.confirm" in js
     assert "confirm('" not in js
 
-def test_password_minimum_is_eight_characters():
+def test_password_minimum_is_twelve_characters():
     import pytest
-    assert hash_password("12345678").startswith("$argon2id$")
-    with pytest.raises(ValueError,match="8 символов"):
-        hash_password("1234567")
+    assert hash_password("A safe password phrase").startswith("$argon2id$")
+    with pytest.raises(ValueError,match="от 12 до 256"):
+        hash_password("12345678901")
 
 def test_admin_can_login_with_new_password_after_self_reset(monkeypatch):
     clean_auth();admin_id=add_user();monkeypatch.setattr(settings,"auth_disabled",False)
     with TestClient(app) as client:
         login(client);csrf=client.cookies["csrf"]
-        changed=client.post(f"/api/users/{admin_id}/reset-password",json={"csrf":csrf,"password":"NewPass88"})
+        changed=client.post(f"/api/users/{admin_id}/reset-password",json={"csrf":csrf,"password":"NewPass88!Test"})
         assert changed.status_code==200
         assert client.get("/",follow_redirects=False).status_code==303
-        response=login(client,password="NewPass88")
+        response=login(client,password="NewPass88!Test")
         assert response.status_code==303 and response.headers["location"]=="/"
 
 def test_login_never_redirects_to_logout(monkeypatch):
@@ -197,27 +197,29 @@ def test_new_user_can_be_forced_to_change_password(monkeypatch):
     clean_auth();admin_id=add_user();monkeypatch.setattr(settings,"auth_disabled",False)
     with TestClient(app) as client:
         login(client);csrf=client.cookies["csrf"]
-        created=client.post("/api/users",json={"csrf":csrf,"username":"firstlogin","display_name":"Первый вход","role":"viewer","password":"Temporary88","must_change_password":True})
+        created=client.post("/api/users",json={"csrf":csrf,"username":"firstlogin","display_name":"Первый вход","role":"viewer","password":"Temporary88!Test","must_change_password":True})
         assert created.status_code==201
         with SessionLocal() as db:assert db.scalar(select(User).where(User.username=="firstlogin")).must_change_password is True
     with TestClient(app) as client:
-        response=login(client,"firstlogin","Temporary88")
+        response=login(client,"firstlogin","Temporary88!Test")
         assert response.status_code==303 and response.headers["location"]=="/change-password"
         assert client.get("/",follow_redirects=False).headers["location"]=="/change-password"
         page_response=client.get("/change-password")
         csrf=client.cookies["csrf"]
-        changed=client.post("/change-password",data={"csrf":csrf,"password":"Permanent88","confirmation":"Permanent88"},follow_redirects=False)
+        denied=client.post("/change-password",data={"csrf":csrf,"password":"Permanent88!Test","confirmation":"Permanent88!Test"},follow_redirects=False)
+        assert "Укажите верный текущий пароль" in denied.text
+        changed=client.post("/change-password",data={"csrf":csrf,"current_password":"Temporary88!Test","password":"Permanent88!Test","confirmation":"Permanent88!Test"},follow_redirects=False)
         assert changed.status_code==303 and changed.headers["location"]=="/"
         assert client.get("/").status_code==200
     with TestClient(app) as client:
-        assert SESSION_COOKIE not in login(client,"firstlogin","Temporary88").cookies
-        assert login(client,"firstlogin","Permanent88").headers["location"]=="/"
+        assert SESSION_COOKIE not in login(client,"firstlogin","Temporary88!Test").cookies
+        assert login(client,"firstlogin","Permanent88!Test").headers["location"]=="/"
 
 def test_first_login_password_must_differ(monkeypatch):
-    clean_auth();user_id=add_user("forced","viewer",password="Temporary88");monkeypatch.setattr(settings,"auth_disabled",False)
+    clean_auth();user_id=add_user("forced","viewer",password="Temporary88!Test");monkeypatch.setattr(settings,"auth_disabled",False)
     with SessionLocal() as db:
         user=db.get(User,user_id);user.must_change_password=True;db.commit()
     with TestClient(app) as client:
-        login(client,"forced","Temporary88");client.get("/change-password");csrf=client.cookies["csrf"]
-        response=client.post("/change-password",data={"csrf":csrf,"password":"Temporary88","confirmation":"Temporary88"})
+        login(client,"forced","Temporary88!Test");client.get("/change-password");csrf=client.cookies["csrf"]
+        response=client.post("/change-password",data={"csrf":csrf,"current_password":"Temporary88!Test","password":"Temporary88!Test","confirmation":"Temporary88!Test"})
         assert response.status_code==200 and "отличаться от временного" in response.text

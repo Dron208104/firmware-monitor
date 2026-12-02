@@ -1,3 +1,4 @@
+import hmac
 import ipaddress, secrets, socket
 from urllib.parse import urlparse
 from cryptography.fernet import Fernet
@@ -16,7 +17,30 @@ def validate_encryption_configuration() -> None:
         raise RuntimeError("ENCRYPTION_KEY имеет некорректный формат") from exc
 def encrypt_secret(value: str) -> str: return _fernet().encrypt(value.encode()).decode()
 def decrypt_secret(value: str) -> str: return _fernet().decrypt(value.encode()).decode()
-def csrf_token() -> str: return secrets.token_urlsafe(32)
+def _sign_csrf(nonce: str, session: str) -> str:
+    key = (settings.secret_key or settings.encryption_key).encode()
+    return hmac.digest(key, f"csrf:v1:{nonce}:{session}".encode(), "sha256").hex()
+
+def csrf_token(session: str = "") -> str:
+    nonce = secrets.token_urlsafe(32)
+    return f"{nonce}.{_sign_csrf(nonce, session)}"
+
+def valid_csrf_token(token: str | None, session: str = "") -> bool:
+    if not isinstance(token, str) or len(token) != 108 or not token.isascii():
+        return False
+    nonce, separator, signature = token.partition(".")
+    return len(nonce) == 43 and bool(separator) and hmac.compare_digest(signature, _sign_csrf(nonce, session))
+
+def browser_http_url(url: str | None) -> str | None:
+    if not url or "\\" in url or any(char.isspace() or ord(char) < 32 for char in url):
+        return None
+    try:
+        parsed = urlparse(url)
+        if parsed.scheme in ("http", "https") and parsed.hostname and parsed.username is None and parsed.password is None:
+            return url
+    except ValueError:
+        pass
+    return None
 
 def validate_public_url(url: str) -> str:
     parsed = urlparse(url)

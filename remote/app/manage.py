@@ -53,7 +53,7 @@ def create_admin(username: str, display_name: str | None = None) -> None:
         normalized = normalize_username(username)
         if db.scalar(select(User).where(User.username==normalized)):
             raise SystemExit("Пользователь уже существует")
-        db.add(User(username=normalized, display_name=(display_name or username).strip(), password_hash=hash_password(password), role="admin", active=True))
+        db.add(User(username=normalized, display_name=(display_name or username).strip(), password_hash=hash_password(password, normalized), role="admin", active=True))
         db.commit()
     print(f"Администратор {normalized} создан")
 
@@ -66,7 +66,7 @@ def reset_password(username: str) -> None:
         user = db.scalar(select(User).where(User.username==normalize_username(username)))
         if not user:
             raise SystemExit("Пользователь не найден")
-        user.password_hash = hash_password(password)
+        user.password_hash = hash_password(password, user.username)
         for session in user.sessions:
             db.delete(session)
         db.commit()

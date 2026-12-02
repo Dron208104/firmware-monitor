@@ -98,7 +98,7 @@ def normalize_smtp_config(data: dict, *, password_saved: bool = False) -> dict:
         raise ValueError("Укажите количество напоминаний от 0 до 10") from exc
     if not 0 <= config["reminder_count"] <= 10:
         raise ValueError("Укажите количество напоминаний от 0 до 10")
-    if config["encryption"] not in {"none", "starttls", "ssl"}:
+    if config["encryption"] not in ("none", "starttls", "ssl"):
         raise ValueError("Выберите тип шифрования SMTP")
     raw_recipients = config["recipients"]
     if isinstance(raw_recipients, str):
